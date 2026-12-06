@@ -1,0 +1,463 @@
+package apikeys_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/crypt"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
+
+	"github.com/kitze/laravel-go-apikeys"
+)
+
+func intPtr(v int) *int                     { return &v }
+func durPtr(v time.Duration) *time.Duration { return &v }
+
+func newTestApp(t testing.TB, pkg *apikeys.Service, envVars map[string]string) *laravel.App {
+	t.Helper()
+
+	vars := map[string]string{
+		"APP_ENV":   "testing",
+		"APP_KEY":   crypt.GenerateKey(crypt.AES256CBC),
+		"APP_DEBUG": "true",
+	}
+	for k, v := range envVars {
+		vars[k] = v
+	}
+	env := config.NewEnv(vars)
+
+	app, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(env),
+		Env:      env,
+		Packages: []laravel.Package{pkg},
+		Routes: laravel.Routes{
+			API: func(route *routing.Router, _ *config.Config) {
+				route.Get("/probe", func(r *web.Request) *web.Response {
+					key, ok := apikeys.KeyFromContext(r)
+					if !ok {
+						return web.JSON(map[string]any{"authenticated": false})
+					}
+					return web.JSON(map[string]any{
+						"authenticated": true,
+						"id":            key.ID,
+						"owner_id":      key.OwnerID,
+						"request_count": key.RequestCount,
+						"has_last_used": key.LastUsedAt != nil,
+					})
+				}).Middleware(apikeys.Middleware{})
+
+				route.Get("/write", func(r *web.Request) *web.Response {
+					key, _ := apikeys.KeyFromContext(r)
+					return web.JSON(map[string]any{"ok": true, "id": key.ID})
+				}).Middleware(apikeys.Middleware{Scopes: []string{"items:write"}})
+
+				route.Get("/optional", func(r *web.Request) *web.Response {
+					key, ok := apikeys.KeyFromContext(r)
+					if !ok {
+						return web.JSON(map[string]any{"guest": true})
+					}
+					return web.JSON(map[string]any{"guest": false, "id": key.ID})
+				}).Middleware(apikeys.Middleware{Optional: true})
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	return app
+}
+
+func doJSON(t testing.TB, app http.Handler, method, target string, headers map[string]string) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
+	req := httptest.NewRequest(method, target, nil)
+	req.Header.Set("Accept", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+
+	var body map[string]any
+	if rec.Body.Len() > 0 {
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	}
+	return rec, body
+}
+
+func TestValidatePrefixAndGenerateAndConstantTimeVerify(t *testing.T) {
+	t.Parallel()
+
+	for _, valid := range []string{"zts_", "tc_", "ak_", "a", strings.Repeat("a", apikeys.MaxPrefixBytes)} {
+		if err := apikeys.ValidatePrefix(valid); err != nil {
+			t.Errorf("ValidatePrefix(%q) = %v, want nil", valid, err)
+		}
+	}
+
+	for _, invalid := range []string{
+		"",
+		"bad prefix",
+		"tab\t_",
+		"nl\n_",
+		"🚀_",
+		strings.Repeat("a", apikeys.MaxPrefixBytes+1),
+	} {
+		if err := apikeys.ValidatePrefix(invalid); err == nil {
+			t.Errorf("ValidatePrefix(%q) = nil, want error", invalid)
+		}
+	}
+
+	gen, err := apikeys.Generate("zts_")
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if !strings.HasPrefix(gen.Plaintext, "zts_") {
+		t.Fatalf("plaintext %q missing prefix", gen.Plaintext)
+	}
+	if len(gen.KeyPrefix) != len("zts_")+6 {
+		t.Fatalf("KeyPrefix %q length = %d, want %d", gen.KeyPrefix, len(gen.KeyPrefix), len("zts_")+6)
+	}
+	if !strings.HasPrefix(gen.Plaintext, gen.KeyPrefix) {
+		t.Fatalf("Plaintext should start with KeyPrefix")
+	}
+	if !apikeys.VerifyHash(gen.Plaintext, gen.KeyHash) {
+		t.Fatalf("VerifyHash failed for generated key")
+	}
+	if apikeys.VerifyHash(gen.Plaintext+"x", gen.KeyHash) {
+		t.Fatalf("VerifyHash accepted wrong key")
+	}
+	if apikeys.VerifyHash("", gen.KeyHash) || apikeys.VerifyHash(gen.Plaintext, "short") {
+		t.Fatalf("VerifyHash accepted malformed input")
+	}
+	if strings.Contains(fmt.Sprintf("%s %#v", gen, gen), gen.Plaintext) {
+		t.Fatalf("GeneratedKey leaked plaintext in String/GoString")
+	}
+}
+
+func TestScopesAndWildcardFailClosed(t *testing.T) {
+	t.Parallel()
+
+	readKey := &apikeys.Key{Scopes: []string{"items:read", "projects:read"}}
+	wildKey := &apikeys.Key{Scopes: []string{"*"}}
+	emptyKey := &apikeys.Key{Scopes: []string{}}
+
+	if !readKey.HasScope("items:read") || readKey.HasScope("items:write") {
+		t.Fatalf("unexpected scope evaluation on readKey")
+	}
+	if !readKey.HasAllScopes("items:read", "projects:read") || readKey.HasAllScopes("items:read", "items:write") {
+		t.Fatalf("unexpected HasAllScopes evaluation on readKey")
+	}
+	if readKey.HasScope("") || readKey.HasScope("   ") {
+		t.Fatalf("blank required scope must fail closed")
+	}
+	if !wildKey.HasScope("anything:delete") || wildKey.HasScope("") {
+		t.Fatalf("unexpected wildcard scope evaluation")
+	}
+	if emptyKey.HasScope("items:read") {
+		t.Fatalf("empty scopes must fail closed")
+	}
+}
+
+func TestSlidingWindowRateLimiterExactAndBounded(t *testing.T) {
+	t.Parallel()
+
+	limiter := apikeys.NewSlidingWindowLimiter(3)
+	base := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	r1 := limiter.Allow("k1", 3, 60*time.Second, base)
+	if !r1.Allowed || r1.Limit != 3 || r1.Remaining != 2 {
+		t.Fatalf("r1 = %+v, want allowed remaining=2", r1)
+	}
+	r2 := limiter.Allow("k1", 3, 60*time.Second, base.Add(20*time.Second))
+	if !r2.Allowed || r2.Remaining != 1 {
+		t.Fatalf("r2 = %+v, want allowed remaining=1", r2)
+	}
+	r3 := limiter.Allow("k1", 3, 60*time.Second, base.Add(40*time.Second))
+	if !r3.Allowed || r3.Remaining != 0 {
+		t.Fatalf("r3 = %+v, want allowed remaining=0", r3)
+	}
+
+	r4 := limiter.Allow("k1", 3, 60*time.Second, base.Add(50*time.Second))
+	if r4.Allowed || r4.Remaining != 0 || r4.RetryAfter != 10*time.Second || !r4.ResetAt.Equal(base.Add(60*time.Second)) {
+		t.Fatalf("r4 = %+v, want denied RetryAfter=10s ResetAt=+60s", r4)
+	}
+
+	r5 := limiter.Allow("k1", 3, 60*time.Second, base.Add(61*time.Second))
+	if !r5.Allowed || r5.Remaining != 0 {
+		t.Fatalf("r5 = %+v, want allowed remaining=0", r5)
+	}
+
+	// Memory bound: inserting 10 distinct keys keeps Len() <= maxEntries (3).
+	for i := range 10 {
+		limiter.Allow(fmt.Sprintf("key-%d", i), 5, 60*time.Second, base.Add(time.Duration(i)*time.Second))
+	}
+	if got := limiter.Len(); got > 3 {
+		t.Fatalf("limiter.Len() = %d, want <= 3", got)
+	}
+}
+
+func TestSlidingWindowConcurrentRaceSafe(t *testing.T) {
+	t.Parallel()
+
+	limiter := apikeys.NewSlidingWindowLimiter(64)
+	now := time.Now().UTC()
+	const limit = 25
+	var allowed atomic.Int64
+	var wg sync.WaitGroup
+
+	for range 80 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res := limiter.Allow("concurrent-key", limit, time.Minute, now)
+			if res.Allowed {
+				allowed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := allowed.Load(); got != limit {
+		t.Fatalf("concurrent allowed = %d, want exact %d", got, limit)
+	}
+}
+
+func TestLaravelIntegrationMiddlewareRateLimitScopesAndLifecycle(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		now = now.Add(d)
+	}
+
+	pkg := apikeys.New(func(cfg *apikeys.Config) {
+		cfg.Now = clock
+	})
+	app := newTestApp(t, pkg, map[string]string{
+		"API_KEYS_PREFIX":            "zts_",
+		"API_KEYS_ACCEPTED_PREFIXES": "legacy_",
+	})
+
+	ctx := app.Context(context.Background())
+	svc := apikeys.From(ctx)
+	if svc != pkg {
+		t.Fatalf("apikeys.From(ctx) did not return registered package")
+	}
+
+	k1, err := svc.Issue(ctx, apikeys.IssueInput{
+		OwnerID:         "42",
+		Name:            "Primary",
+		Scopes:          []string{"items:read"},
+		RateLimitMax:    intPtr(2),
+		RateLimitWindow: durPtr(60 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("Issue k1: %v", err)
+	}
+
+	if strings.Contains(fmt.Sprintf("%v %#v", k1, k1), k1.Plaintext) {
+		t.Fatalf("IssuedKey leaked plaintext")
+	}
+	rawJSON, err := json.Marshal(k1.Key)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	if strings.Contains(string(rawJSON), "key_hash") || strings.Contains(string(rawJSON), k1.Key.KeyHash) {
+		t.Fatalf("Key JSON leaked key_hash: %s", string(rawJSON))
+	}
+
+	// Missing credential -> 401 on protected route, 200 guest on optional route.
+	rec, body := doJSON(t, app, http.MethodGet, "/api/probe", nil)
+	if rec.Code != http.StatusUnauthorized || body["error"] != "missing_api_key" {
+		t.Fatalf("missing key: status=%d body=%v", rec.Code, body)
+	}
+	rec, body = doJSON(t, app, http.MethodGet, "/api/optional", nil)
+	if rec.Code != http.StatusOK || body["guest"] != true {
+		t.Fatalf("optional guest: status=%d body=%v", rec.Code, body)
+	}
+
+	// Invalid credential -> 401 even on optional route.
+	rec, body = doJSON(t, app, http.MethodGet, "/api/optional", map[string]string{"x-api-key": "zts_does_not_exist"})
+	if rec.Code != http.StatusUnauthorized || body["error"] != "invalid_api_key" {
+		t.Fatalf("invalid key on optional: status=%d body=%v", rec.Code, body)
+	}
+
+	// Query param is OFF by default.
+	rec, _ = doJSON(t, app, http.MethodGet, "/api/probe?api_key="+k1.Plaintext, nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("query param should be off by default, got status=%d", rec.Code)
+	}
+
+	// 1st request via case-insensitive Authorization: bearer <key> succeeds with X-RateLimit headers.
+	rec, body = doJSON(t, app, http.MethodGet, "/api/probe", map[string]string{"Authorization": "bearer " + k1.Plaintext})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bearer auth failed: status=%d body=%v", rec.Code, body)
+	}
+	if body["authenticated"] != true || body["owner_id"] != "42" || body["request_count"] != float64(1) || body["has_last_used"] != true {
+		t.Fatalf("unexpected probe body: %v", body)
+	}
+	if rec.Header().Get("X-RateLimit-Limit") != "2" || rec.Header().Get("X-RateLimit-Remaining") != "1" || rec.Header().Get("X-RateLimit-Reset") == "" {
+		t.Fatalf("unexpected rate limit headers: %v", rec.Header())
+	}
+
+	// 2nd request via x-api-key to scope-protected route returns 403 insufficient_scope.
+	rec, body = doJSON(t, app, http.MethodGet, "/api/write", map[string]string{"x-api-key": k1.Plaintext})
+	if rec.Code != http.StatusForbidden || body["error"] != "insufficient_scope" {
+		t.Fatalf("scope check: status=%d body=%v", rec.Code, body)
+	}
+	if rec.Header().Get("X-RateLimit-Remaining") != "0" {
+		t.Fatalf("expected X-RateLimit-Remaining=0, got %q", rec.Header().Get("X-RateLimit-Remaining"))
+	}
+
+	// 3rd request within 60s window returns 429 Too Many Requests + Retry-After header.
+	rec, body = doJSON(t, app, http.MethodGet, "/api/probe", map[string]string{"x-api-key": k1.Plaintext})
+	if rec.Code != http.StatusTooManyRequests || body["error"] != "rate_limit_exceeded" {
+		t.Fatalf("rate limit: status=%d body=%v", rec.Code, body)
+	}
+	if rec.Header().Get("Retry-After") == "" || rec.Header().Get("X-RateLimit-Remaining") != "0" {
+		t.Fatalf("missing Retry-After or X-RateLimit-Remaining on 429: %v", rec.Header())
+	}
+
+	// Advancing clock past 60s window restores quota.
+	advance(61 * time.Second)
+	rec, _ = doJSON(t, app, http.MethodGet, "/api/probe", map[string]string{"x-api-key": k1.Plaintext})
+	if rec.Code != http.StatusOK || rec.Header().Get("X-RateLimit-Remaining") != "1" {
+		t.Fatalf("post-window request: status=%d rem=%q", rec.Code, rec.Header().Get("X-RateLimit-Remaining"))
+	}
+
+	// Wildcard key with legacy prefix passes scope-protected /api/write.
+	kWild, err := svc.Issue(ctx, apikeys.IssueInput{
+		OwnerID: "42",
+		Name:    "Admin",
+		Prefix:  "legacy_",
+		Scopes:  []string{"*"},
+	})
+	if err != nil {
+		t.Fatalf("Issue kWild: %v", err)
+	}
+	rec, _ = doJSON(t, app, http.MethodGet, "/api/write", map[string]string{"Authorization": "Bearer " + kWild.Plaintext})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("wildcard key write: status=%d", rec.Code)
+	}
+
+	// Usage metering isolates keys for the same owner.
+	if err := svc.RecordUsageForKey(ctx, k1.Key, "rest", "items.list"); err != nil {
+		t.Fatalf("RecordUsageForKey: %v", err)
+	}
+	if err := svc.RecordUsageForKey(ctx, k1.Key, "rest", "items.list"); err != nil {
+		t.Fatalf("RecordUsageForKey: %v", err)
+	}
+	if err := svc.RecordUsageForKey(ctx, kWild.Key, "rest", "items.list"); err != nil {
+		t.Fatalf("RecordUsageForKey: %v", err)
+	}
+	usage, err := svc.UsageForOwner(ctx, "42")
+	if err != nil {
+		t.Fatalf("UsageForOwner: %v", err)
+	}
+	if len(usage) != 2 {
+		t.Fatalf("usage len = %d, want 2", len(usage))
+	}
+
+	// Cross-owner disable and revoke return ErrNotFound.
+	if _, err := svc.SetEnabled(ctx, "999", k1.Key.ID, false); !errors.Is(err, apikeys.ErrNotFound) {
+		t.Fatalf("cross-owner SetEnabled = %v, want ErrNotFound", err)
+	}
+	if err := svc.Revoke(ctx, "999", k1.Key.ID); !errors.Is(err, apikeys.ErrNotFound) {
+		t.Fatalf("cross-owner Revoke = %v, want ErrNotFound", err)
+	}
+
+	// Owner disable -> 401 revoked_api_key.
+	if _, err := svc.SetEnabled(ctx, "42", k1.Key.ID, false); err != nil {
+		t.Fatalf("SetEnabled false: %v", err)
+	}
+	rec, body = doJSON(t, app, http.MethodGet, "/api/probe", map[string]string{"x-api-key": k1.Plaintext})
+	if rec.Code != http.StatusUnauthorized || body["error"] != "revoked_api_key" {
+		t.Fatalf("disabled key: status=%d body=%v", rec.Code, body)
+	}
+
+	// Owner revoke works.
+	if err := svc.Revoke(ctx, "42", k1.Key.ID); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	if _, err := svc.Verify(ctx, k1.Plaintext); !errors.Is(err, apikeys.ErrRevokedKey) {
+		t.Fatalf("Verify revoked key = %v, want ErrRevokedKey", err)
+	}
+
+	// Expiration check and PruneExpired.
+	past := clock().Add(-time.Minute)
+	kExp, err := svc.Issue(ctx, apikeys.IssueInput{
+		OwnerID:   "42",
+		Name:      "Expired",
+		ExpiresAt: &past,
+	})
+	if err != nil {
+		t.Fatalf("Issue expired: %v", err)
+	}
+	rec, body = doJSON(t, app, http.MethodGet, "/api/probe", map[string]string{"x-api-key": kExp.Plaintext})
+	if rec.Code != http.StatusUnauthorized || body["error"] != "expired_api_key" {
+		t.Fatalf("expired key: status=%d body=%v", rec.Code, body)
+	}
+
+	pruned, err := svc.PruneExpired(ctx)
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneExpired = (%d, %v), want (1, nil)", pruned, err)
+	}
+}
+
+func TestOptInQueryParamAndStartupValidation(t *testing.T) {
+	t.Parallel()
+
+	pkg := apikeys.New()
+	app := newTestApp(t, pkg, map[string]string{
+		"API_KEYS_PREFIX":            "tc_",
+		"API_KEYS_ALLOW_QUERY_PARAM": "true",
+	})
+
+	ctx := app.Context(context.Background())
+	issued, err := apikeys.From(ctx).Issue(ctx, apikeys.IssueInput{
+		OwnerID: "7",
+		Name:    "QueryKey",
+	})
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	rec, body := doJSON(t, app, http.MethodGet, "/api/probe?api_key="+issued.Plaintext, nil)
+	if rec.Code != http.StatusOK || body["owner_id"] != "7" {
+		t.Fatalf("query param auth: status=%d body=%v", rec.Code, body)
+	}
+
+	// Invalid prefix must prevent Laravel application startup.
+	badEnv := config.NewEnv(map[string]string{
+		"APP_ENV":         "testing",
+		"APP_KEY":         crypt.GenerateKey(crypt.AES256CBC),
+		"API_KEYS_PREFIX": "bad prefix",
+	})
+	_, err = laravel.New(laravel.Options{
+		Config:   config.FromEnv(badEnv),
+		Env:      badEnv,
+		Packages: []laravel.Package{apikeys.New()},
+	})
+	if err == nil {
+		t.Fatalf("expected startup error for invalid API_KEYS_PREFIX, got nil")
+	}
+}
