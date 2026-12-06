@@ -2,6 +2,7 @@ package apikeys
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -215,7 +216,7 @@ func (s *Service) ExtractToken(r *web.Request) (string, bool) {
 
 // Issue generates, hashes, and persists a new API key, returning the plaintext secret once.
 func (s *Service) Issue(ctx context.Context, input IssueInput) (*IssuedKey, error) {
-	cfg, _, store, _ := s.state()
+	cfg, prefixes, store, _ := s.state()
 
 	prefix := cfg.Prefix
 	if input.Prefix != "" {
@@ -223,6 +224,9 @@ func (s *Service) Issue(ctx context.Context, input IssueInput) (*IssuedKey, erro
 	}
 	if err := ValidatePrefix(prefix); err != nil {
 		return nil, err
+	}
+	if len(prefixes) > 0 && !slices.Contains(prefixes, prefix) {
+		return nil, fmt.Errorf("%w: prefix %q is not in accepted prefixes", ErrInvalidInput, prefix)
 	}
 
 	ownerID := strings.TrimSpace(input.OwnerID)
@@ -349,27 +353,52 @@ func (s *Service) AuthenticateRequest(r *web.Request) (*AuthOutcome, error) {
 		return &AuthOutcome{Status: StatusInvalid}, nil
 	}
 
-	key, err := s.Verify(r.Context(), token)
-	if err != nil {
-		switch err {
-		case ErrInvalidKey:
-			return &AuthOutcome{Status: StatusInvalid}, nil
-		case ErrExpiredKey:
-			return &AuthOutcome{Status: StatusExpired}, nil
-		case ErrRevokedKey:
-			return &AuthOutcome{Status: StatusRevoked}, nil
-		default:
-			return nil, err
-		}
+	cfg, prefixes, store, _ := s.state()
+	trimmed := strings.TrimSpace(token)
+	if !isPlausibleToken(trimmed, prefixes) {
+		return &AuthOutcome{Status: StatusInvalid}, nil
 	}
 
-	rl := s.CheckRateLimit(key)
+	found, err := store.FindByHash(r.Context(), HashKey(trimmed))
+	if err != nil {
+		if isNotFound(err) {
+			return &AuthOutcome{Status: StatusInvalid}, nil
+		}
+		return nil, err
+	}
+	if !VerifyHash(trimmed, found.KeyHash) {
+		return &AuthOutcome{Status: StatusInvalid}, nil
+	}
+
+	now := cfg.now()
+	if found.IsRevoked() {
+		return &AuthOutcome{Status: StatusRevoked}, nil
+	}
+	if found.IsExpired(now) {
+		return &AuthOutcome{Status: StatusExpired}, nil
+	}
+
+	rl := s.CheckRateLimit(found)
 	if !rl.Allowed {
 		return &AuthOutcome{
 			Status:    StatusRateLimited,
-			Key:       key,
+			Key:       found,
 			RateLimit: &rl,
 		}, nil
+	}
+
+	key, err := store.TouchUsage(r.Context(), found.ID, now)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrRevokedKey):
+			return &AuthOutcome{Status: StatusRevoked}, nil
+		case errors.Is(err, ErrExpiredKey):
+			return &AuthOutcome{Status: StatusExpired}, nil
+		case isNotFound(err):
+			return &AuthOutcome{Status: StatusInvalid}, nil
+		default:
+			return nil, err
+		}
 	}
 
 	return &AuthOutcome{
@@ -513,10 +542,18 @@ func (m Middleware) Handle(r *web.Request, next web.Next) *web.Response {
 }
 
 func jsonError(e *Error) *web.Response {
-	return web.JSON(map[string]any{
+	res := web.JSON(map[string]any{
 		"error":   e.Code,
 		"message": e.Message,
 	}).WithStatus(e.HTTPStatus)
+	if e.HTTPStatus == http.StatusUnauthorized {
+		if e == ErrMissingKey {
+			res = res.WithHeader("WWW-Authenticate", `Bearer realm="api"`)
+		} else {
+			res = res.WithHeader("WWW-Authenticate", `Bearer realm="api", error="invalid_token"`)
+		}
+	}
+	return res
 }
 
 func applyRateLimitHeaders(res *web.Response, rl *RateLimitResult) {

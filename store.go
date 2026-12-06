@@ -2,6 +2,7 @@ package apikeys
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sort"
 	"sync"
@@ -59,8 +60,18 @@ func NewMemoryStore() *MemoryStore {
 }
 
 func (m *MemoryStore) Create(_ context.Context, key *Key) error {
+	if key == nil || key.ID == "" || key.KeyHash == "" {
+		return fmt.Errorf("%w: key id and key hash are required", ErrInvalidInput)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if _, exists := m.byID[key.ID]; exists {
+		return fmt.Errorf("%w: duplicate API key id", ErrInvalidInput)
+	}
+	if _, exists := m.byHash[key.KeyHash]; exists {
+		return fmt.Errorf("%w: duplicate API key hash", ErrInvalidInput)
+	}
 
 	cp := key.Clone()
 	m.byID[cp.ID] = cp
@@ -121,8 +132,11 @@ func (m *MemoryStore) TouchUsage(_ context.Context, keyID string, usedAt time.Ti
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if !k.IsActive(usedAt) {
+	if k.IsRevoked() {
 		return nil, ErrRevokedKey
+	}
+	if k.IsExpired(usedAt) {
+		return nil, ErrExpiredKey
 	}
 	k.RequestCount++
 	ts := usedAt.UTC()
@@ -166,7 +180,9 @@ func (m *MemoryStore) PruneExpired(_ context.Context, now time.Time) (int64, err
 	var pruned int64
 	for id, k := range m.byID {
 		if k.IsExpired(now) {
-			delete(m.byHash, k.KeyHash)
+			if m.byHash[k.KeyHash] == id {
+				delete(m.byHash, k.KeyHash)
+			}
 			delete(m.byID, id)
 			pruned++
 		}

@@ -1,6 +1,7 @@
 package apikeys
 
 import (
+	"slices"
 	"sync"
 	"time"
 )
@@ -25,7 +26,8 @@ type windowBucket struct {
 	prevCount   int
 	currCount   int
 
-	lastSeen time.Time
+	lastSeen  time.Time
+	expiresAt time.Time
 }
 
 // SlidingWindowLimiter is a thread-safe, memory-bounded per-key sliding-window rate limiter.
@@ -65,12 +67,17 @@ func (l *SlidingWindowLimiter) Allow(keyID string, limit int, window time.Durati
 	b, ok := l.buckets[keyID]
 	if !ok {
 		if len(l.buckets) >= l.maxEntries {
-			l.evictLocked(now, window)
+			l.evictLocked(now)
 		}
 		b = &windowBucket{}
 		l.buckets[keyID] = b
 	}
-	b.lastSeen = now
+	if now.After(b.lastSeen) {
+		b.lastSeen = now
+	}
+	if exp := now.Add(window); exp.After(b.expiresAt) {
+		b.expiresAt = exp
+	}
 
 	if limit <= exactLogLimitCap {
 		return l.allowExactLocked(b, limit, window, now)
@@ -106,7 +113,14 @@ func (l *SlidingWindowLimiter) allowExactLocked(b *windowBucket, limit int, wind
 		}
 	}
 
-	b.timestamps = append(b.timestamps, now)
+	if len(b.timestamps) == 0 || !now.Before(b.timestamps[len(b.timestamps)-1]) {
+		b.timestamps = append(b.timestamps, now)
+	} else {
+		idx, _ := slices.BinarySearchFunc(b.timestamps, now, func(a, target time.Time) int {
+			return a.Compare(target)
+		})
+		b.timestamps = slices.Insert(b.timestamps, idx, now)
+	}
 	resetAt := b.timestamps[0].Add(window)
 	return RateLimitResult{
 		Allowed:   true,
@@ -136,6 +150,8 @@ func (l *SlidingWindowLimiter) allowApproxLocked(b *windowBucket, limit int, win
 	weight := float64(window-elapsed) / float64(window)
 	if weight < 0 {
 		weight = 0
+	} else if weight > 1 {
+		weight = 1
 	}
 	estimated := float64(b.currCount) + float64(b.prevCount)*weight
 	resetAt := b.windowStart.Add(window)
@@ -167,11 +183,10 @@ func (l *SlidingWindowLimiter) allowApproxLocked(b *windowBucket, limit int, win
 	}
 }
 
-func (l *SlidingWindowLimiter) evictLocked(now time.Time, window time.Duration) {
-	// First pass: remove stale entries that haven't been touched for at least a window.
-	cutoff := now.Add(-window)
+func (l *SlidingWindowLimiter) evictLocked(now time.Time) {
+	// First pass: remove only entries whose own rate-limit window has fully expired.
 	for id, bucket := range l.buckets {
-		if !bucket.lastSeen.After(cutoff) {
+		if !bucket.expiresAt.After(now) {
 			delete(l.buckets, id)
 		}
 	}

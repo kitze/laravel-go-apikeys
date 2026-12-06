@@ -461,3 +461,123 @@ func TestOptInQueryParamAndStartupValidation(t *testing.T) {
 		t.Fatalf("expected startup error for invalid API_KEYS_PREFIX, got nil")
 	}
 }
+
+func TestIssueRejectsUnacceptedPrefixAndRateLimitBeforeTouchAnd401Challenge(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	svc := apikeys.New(func(cfg *apikeys.Config) {
+		cfg.Prefix = "ak_"
+		cfg.AcceptedPrefixes = []string{"legacy_"}
+		cfg.Now = func() time.Time { return now }
+	})
+	app := newTestApp(t, svc, map[string]string{
+		"API_KEYS_PREFIX":            "ak_",
+		"API_KEYS_ACCEPTED_PREFIXES": "legacy_",
+	})
+	ctx := app.Context(context.Background())
+
+	// 1. Unaccepted prefix override must be rejected before persistence.
+	if _, err := svc.Issue(ctx, apikeys.IssueInput{
+		OwnerID: "owner-1",
+		Name:    "BadPrefix",
+		Prefix:  "unknown_",
+	}); !errors.Is(err, apikeys.ErrInvalidInput) {
+		t.Fatalf("Issue with unaccepted prefix = %v, want ErrInvalidInput", err)
+	}
+	keys, err := svc.ListForOwner(ctx, "owner-1")
+	if err != nil || len(keys) != 0 {
+		t.Fatalf("unaccepted prefix should not have persisted any key, got %d err=%v", len(keys), err)
+	}
+
+	// 2. 401 responses must include WWW-Authenticate challenge.
+	recMissing, _ := doJSON(t, app, http.MethodGet, "/api/probe", nil)
+	if recMissing.Code != http.StatusUnauthorized || !strings.Contains(recMissing.Header().Get("WWW-Authenticate"), "Bearer") {
+		t.Fatalf("401 missing key WWW-Authenticate=%q", recMissing.Header().Get("WWW-Authenticate"))
+	}
+	recInvalid, _ := doJSON(t, app, http.MethodGet, "/api/probe", map[string]string{"Authorization": "Bearer ak_invalid_token_xyz"})
+	if recInvalid.Code != http.StatusUnauthorized || !strings.Contains(recInvalid.Header().Get("WWW-Authenticate"), `error="invalid_token"`) {
+		t.Fatalf("401 invalid key WWW-Authenticate=%q", recInvalid.Header().Get("WWW-Authenticate"))
+	}
+
+	// 3. Rate-limited requests (429) must NOT call TouchUsage / increment RequestCount.
+	issued, err := svc.Issue(ctx, apikeys.IssueInput{
+		OwnerID:         "owner-1",
+		Name:            "Limited",
+		RateLimitMax:    intPtr(1),
+		RateLimitWindow: durPtr(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("Issue limited key: %v", err)
+	}
+	rec1, _ := doJSON(t, app, http.MethodGet, "/api/probe", map[string]string{"x-api-key": issued.Plaintext})
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("1st request status=%d", rec1.Code)
+	}
+	for range 3 {
+		recRL, _ := doJSON(t, app, http.MethodGet, "/api/probe", map[string]string{"x-api-key": issued.Plaintext})
+		if recRL.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429, got %d", recRL.Code)
+		}
+		if recRL.Header().Get("WWW-Authenticate") != "" {
+			t.Fatalf("429 should not set WWW-Authenticate, got %q", recRL.Header().Get("WWW-Authenticate"))
+		}
+	}
+	stored, err := svc.Store().FindByID(ctx, "owner-1", issued.Key.ID)
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if stored.RequestCount != 1 {
+		t.Fatalf("RequestCount = %d after 3 rate-limited requests, want 1", stored.RequestCount)
+	}
+}
+
+func TestRateLimiterPerBucketExpiryOutOfOrderAndStoreDuplicateRejection(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	// 1. Short-window key triggering eviction must NOT purge an active long-window bucket as stale.
+	limiter := apikeys.NewSlidingWindowLimiter(2)
+	if r := limiter.Allow("long-key", 1, time.Hour, base); !r.Allowed {
+		t.Fatalf("long-key initial should be allowed")
+	}
+	// short-expired finishes at base+10s; at base+2m it is genuinely expired while long-key has 58m left.
+	if r := limiter.Allow("short-expired", 1, 10*time.Second, base); !r.Allowed {
+		t.Fatalf("short-expired initial should be allowed")
+	}
+	if r := limiter.Allow("short-new", 1, time.Minute, base.Add(2*time.Minute)); !r.Allowed {
+		t.Fatalf("short-new initial should be allowed")
+	}
+	// long-key must STILL be rate-limited (its 1h bucket survived eviction because short-expired was pruned).
+	if r := limiter.Allow("long-key", 1, time.Hour, base.Add(2*time.Minute+time.Second)); r.Allowed {
+		t.Fatalf("long-key active 1h bucket was prematurely evicted by short-window key")
+	}
+
+	// 2. Out-of-order timestamps in exact sliding window must remain sorted and prune accurately.
+	ooo := apikeys.NewSlidingWindowLimiter(10)
+	if r := ooo.Allow("k", 2, time.Minute, base.Add(2*time.Second)); !r.Allowed {
+		t.Fatalf("first out-of-order allow failed")
+	}
+	if r := ooo.Allow("k", 2, time.Minute, base); !r.Allowed {
+		t.Fatalf("second out-of-order allow failed")
+	}
+	// At base+61s, the entry at base has expired while base+2s is still active -> request must be allowed!
+	if r := ooo.Allow("k", 2, time.Minute, base.Add(61*time.Second)); !r.Allowed {
+		t.Fatalf("expired out-of-order timestamp was not pruned: %+v", r)
+	}
+
+	// 3. MemoryStore.Create rejects duplicate IDs and duplicate KeyHashes.
+	store := apikeys.NewMemoryStore()
+	ctx := context.Background()
+	exp := base.Add(-time.Minute)
+	if err := store.Create(ctx, &apikeys.Key{ID: "id-1", OwnerID: "o", KeyHash: "hash-dup", Enabled: true, ExpiresAt: &exp}); err != nil {
+		t.Fatalf("Create first key: %v", err)
+	}
+	if err := store.Create(ctx, &apikeys.Key{ID: "id-2", OwnerID: "o", KeyHash: "hash-dup", Enabled: true}); !errors.Is(err, apikeys.ErrInvalidInput) {
+		t.Fatalf("duplicate hash Create = %v, want ErrInvalidInput", err)
+	}
+	if err := store.Create(ctx, &apikeys.Key{ID: "id-1", OwnerID: "o", KeyHash: "hash-other", Enabled: true}); !errors.Is(err, apikeys.ErrInvalidInput) {
+		t.Fatalf("duplicate id Create = %v, want ErrInvalidInput", err)
+	}
+}
