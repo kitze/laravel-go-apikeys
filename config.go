@@ -5,6 +5,8 @@ package apikeys
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -88,10 +90,12 @@ func DefaultConfig() Config {
 	}
 }
 
-func configFromEnv(env *config.Env) Config {
+const maxWindowSeconds = int64(math.MaxInt64) / int64(time.Second)
+
+func configFromEnv(env *config.Env) (Config, error) {
 	cfg := DefaultConfig()
 	if env == nil {
-		return cfg
+		return cfg, nil
 	}
 
 	cfg.Prefix = env.String("API_KEYS_PREFIX", DefaultPrefix)
@@ -106,11 +110,19 @@ func configFromEnv(env *config.Env) Config {
 	cfg.AllowQueryParam = env.Bool("API_KEYS_ALLOW_QUERY_PARAM", false)
 	cfg.QueryParam = env.String("API_KEYS_QUERY_PARAM", DefaultQueryParam)
 	cfg.DefaultRateLimitMax = env.Int("API_KEYS_DEFAULT_RATE_LIMIT_MAX", DefaultRateLimitMax)
-	windowSecs := env.Int("API_KEYS_DEFAULT_RATE_LIMIT_WINDOW_SECS", int(DefaultRateLimitWindow/time.Second))
-	if windowSecs > 0 {
-		cfg.DefaultRateLimitWindow = time.Duration(windowSecs) * time.Second
+	if raw, ok := env.Lookup("API_KEYS_DEFAULT_RATE_LIMIT_WINDOW_SECS"); ok {
+		windowSecs, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: rate limit window seconds must be an integer", ErrInvalidInput)
+		}
+		if windowSecs < 0 || windowSecs > maxWindowSeconds {
+			return Config{}, fmt.Errorf("%w: rate limit window seconds out of range", ErrInvalidInput)
+		}
+		if windowSecs > 0 {
+			cfg.DefaultRateLimitWindow = time.Duration(windowSecs) * time.Second
+		}
 	}
-	return cfg
+	return cfg, nil
 }
 
 // ValidatePrefix ensures prefix is 1..=26 printable non-whitespace ASCII bytes.

@@ -5,9 +5,20 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
+
+func validateUsageDay(day string) error {
+	if len(day) != len(time.DateOnly) {
+		return fmt.Errorf("%w: beforeDay must be a valid YYYY-MM-DD date", ErrInvalidInput)
+	}
+	if _, err := time.Parse(time.DateOnly, day); err != nil {
+		return fmt.Errorf("%w: beforeDay must be a valid YYYY-MM-DD date", ErrInvalidInput)
+	}
+	return nil
+}
 
 // UsageDaily tracks UTC daily request counts per (owner, key, day, transport, operation).
 type UsageDaily struct {
@@ -166,7 +177,10 @@ func (m *MemoryStore) SetEnabled(_ context.Context, ownerID, keyID string, enabl
 		return nil, ErrNotFound
 	}
 	k.Enabled = enabled
-	k.UpdatedAt = updatedAt.UTC()
+	ts := updatedAt.UTC()
+	if ts.After(k.UpdatedAt) {
+		k.UpdatedAt = ts
+	}
 	return k.Clone(), nil
 }
 
@@ -181,7 +195,9 @@ func (m *MemoryStore) Revoke(_ context.Context, ownerID, keyID string, revokedAt
 	ts := revokedAt.UTC()
 	k.Enabled = false
 	k.RevokedAt = &ts
-	k.UpdatedAt = ts
+	if ts.After(k.UpdatedAt) {
+		k.UpdatedAt = ts
+	}
 	return nil
 }
 
@@ -262,12 +278,15 @@ func (m *MemoryStore) UsageByOwner(_ context.Context, ownerID string) ([]UsageDa
 		if a.Operation > b.Operation {
 			return 1
 		}
-		return 0
+		return strings.Compare(a.Transport, b.Transport)
 	})
 	return out, nil
 }
 
 func (m *MemoryStore) PruneUsageBefore(_ context.Context, beforeDay string) (int64, error) {
+	if err := validateUsageDay(beforeDay); err != nil {
+		return 0, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 

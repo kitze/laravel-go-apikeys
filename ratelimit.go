@@ -1,6 +1,7 @@
 package apikeys
 
 import (
+	"math/bits"
 	"slices"
 	"sync"
 	"time"
@@ -98,8 +99,8 @@ func (l *SlidingWindowLimiter) allowExactLocked(b *windowBucket, limit int, wind
 	}
 
 	if len(b.timestamps) >= limit {
-		oldest := b.timestamps[0]
-		resetAt := oldest.Add(window)
+		idx := len(b.timestamps) - limit
+		resetAt := b.timestamps[idx].Add(window)
 		retryAfter := resetAt.Sub(now)
 		if retryAfter < 0 {
 			retryAfter = 0
@@ -157,7 +158,8 @@ func (l *SlidingWindowLimiter) allowApproxLocked(b *windowBucket, limit int, win
 	resetAt := b.windowStart.Add(window)
 
 	if int(estimated) >= limit {
-		retryAfter := resetAt.Sub(now)
+		nextResetAt := approxNextAllowedAt(b.windowStart, b.currCount, b.prevCount, limit, window)
+		retryAfter := nextResetAt.Sub(now)
 		if retryAfter < 0 {
 			retryAfter = 0
 		}
@@ -165,7 +167,7 @@ func (l *SlidingWindowLimiter) allowApproxLocked(b *windowBucket, limit int, win
 			Allowed:    false,
 			Limit:      limit,
 			Remaining:  0,
-			ResetAt:    resetAt,
+			ResetAt:    nextResetAt,
 			RetryAfter: retryAfter,
 		}
 	}
@@ -181,6 +183,57 @@ func (l *SlidingWindowLimiter) allowApproxLocked(b *windowBucket, limit int, win
 		Remaining: rem,
 		ResetAt:   resetAt,
 	}
+}
+
+func approxElapsedForAllowed(curr, prev, limit int, window time.Duration) time.Duration {
+	// Find the earliest elapsed duration e in (0, window] such that
+	// int(float64(curr) + float64(prev)*float64(window-e)/float64(window)) < limit.
+	if prev <= 0 || curr >= limit {
+		return window
+	}
+	avail := limit - curr
+	if prev < avail {
+		return 0
+	}
+	excess := prev - avail
+	hi, lo := bits.Mul64(uint64(excess), uint64(window))
+	q, _ := bits.Div64(hi, lo, uint64(prev))
+	e := time.Duration(q) + 1
+	if e > window {
+		e = window
+	}
+
+	isAllowed := func(el time.Duration) bool {
+		if el >= window {
+			return curr < limit
+		}
+		w := float64(window-el) / float64(window)
+		return int(float64(curr)+float64(prev)*w) < limit
+	}
+	if isAllowed(e) {
+		return e
+	}
+	// Refine via binary search in [e, window] to account for float64 ULP rounding on large windows.
+	low, high := e, window
+	for low < high {
+		mid := low + (high-low)/2
+		if isAllowed(mid) {
+			high = mid
+		} else {
+			low = mid + 1
+		}
+	}
+	return low
+}
+
+func approxNextAllowedAt(windowStart time.Time, currCount, prevCount, limit int, window time.Duration) time.Time {
+	if currCount < limit {
+		return windowStart.Add(approxElapsedForAllowed(currCount, prevCount, limit, window))
+	}
+	// Current bucket is already full; the earliest slot is in the next window,
+	// where currCount becomes prevCount and the new current count starts at 0.
+	nextStart := windowStart.Add(window)
+	return nextStart.Add(approxElapsedForAllowed(0, currCount, limit, window))
 }
 
 func (l *SlidingWindowLimiter) evictLocked(now time.Time) {

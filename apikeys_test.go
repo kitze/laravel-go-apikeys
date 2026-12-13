@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,6 +82,17 @@ func newTestApp(t testing.TB, pkg *apikeys.Service, envVars map[string]string) *
 	return app
 }
 
+func decodeJSONResponse(data []byte) (map[string]any, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	var body map[string]any
+	if err := json.Unmarshal(data, &body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
 func doJSON(t testing.TB, app http.Handler, method, target string, headers map[string]string) (*httptest.ResponseRecorder, map[string]any) {
 	t.Helper()
 	req := httptest.NewRequest(method, target, nil)
@@ -90,9 +103,9 @@ func doJSON(t testing.TB, app http.Handler, method, target string, headers map[s
 	rec := httptest.NewRecorder()
 	app.ServeHTTP(rec, req)
 
-	var body map[string]any
-	if rec.Body.Len() > 0 {
-		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	body, err := decodeJSONResponse(rec.Body.Bytes())
+	if err != nil {
+		t.Fatalf("%s %s: invalid JSON response (status %d): %v (body=%q)", method, target, rec.Code, err, rec.Body.String())
 	}
 	return rec, body
 }
@@ -822,4 +835,408 @@ func TestMemoryStoreUsagePartitioningPruningAndConcurrency(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestPruneUsageBeforeRejectsMalformedDates(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := apikeys.NewMemoryStore()
+	svc := apikeys.New(func(c *apikeys.Config) {
+		c.Store = store
+	})
+
+	if err := store.RecordUsage(ctx, "owner-1", "k1", "2026-10-01", "rest", "op"); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	if err := store.RecordUsage(ctx, "owner-1", "k1", "2026-09-15", "rest", "op"); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+
+	for _, bad := range []string{"2026-2-01", "2026-02-30", "", "invalid", "2026-10-01T00:00:00Z"} {
+		if n, err := store.PruneUsageBefore(ctx, bad); !errors.Is(err, apikeys.ErrInvalidInput) || n != 0 {
+			t.Fatalf("store.PruneUsageBefore(%q) = (%d, %v), want (0, ErrInvalidInput)", bad, n, err)
+		}
+		if n, err := svc.PruneUsageBefore(ctx, bad); !errors.Is(err, apikeys.ErrInvalidInput) || n != 0 {
+			t.Fatalf("svc.PruneUsageBefore(%q) = (%d, %v), want (0, ErrInvalidInput)", bad, n, err)
+		}
+	}
+
+	// Both records must remain untouched.
+	rows, err := store.UsageByOwner(ctx, "owner-1")
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("UsageByOwner after invalid prune = (%d, %v), want 2", len(rows), err)
+	}
+
+	// Valid cutoff preserves record exactly on the cutoff date and prunes older ones.
+	pruned, err := svc.PruneUsageBefore(ctx, "2026-10-01")
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneUsageBefore(2026-10-01) = (%d, %v), want (1, nil)", pruned, err)
+	}
+	rows, _ = store.UsageByOwner(ctx, "owner-1")
+	if len(rows) != 1 || rows[0].Day != "2026-10-01" {
+		t.Fatalf("remaining rows = %+v, want only 2026-10-01", rows)
+	}
+}
+
+func TestSetEnabledAndRevokeMonotonicUpdatedAt(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := apikeys.NewMemoryStore()
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	if err := store.Create(ctx, &apikeys.Key{
+		ID:        "k-mono",
+		OwnerID:   "owner-1",
+		KeyHash:   "hash-mono",
+		Enabled:   true,
+		CreatedAt: base,
+		UpdatedAt: base.Add(10 * time.Second),
+	}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	k, err := store.SetEnabled(ctx, "owner-1", "k-mono", false, base.Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("SetEnabled: %v", err)
+	}
+	if !k.UpdatedAt.Equal(base.Add(10 * time.Second)) {
+		t.Fatalf("SetEnabled regressed UpdatedAt to %v, want %v", k.UpdatedAt, base.Add(10*time.Second))
+	}
+
+	if err := store.Revoke(ctx, "owner-1", "k-mono", base.Add(3*time.Second)); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	got, err := store.FindByID(ctx, "owner-1", "k-mono")
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if !got.UpdatedAt.Equal(base.Add(10 * time.Second)) {
+		t.Fatalf("Revoke regressed UpdatedAt to %v, want %v", got.UpdatedAt, base.Add(10*time.Second))
+	}
+}
+
+func TestConfigureCallbackRunsOnceAndPreservesStoreAcrossRegister(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// Case 1: Normal Laravel registration runs callback exactly once.
+	var calls1 atomic.Int32
+	pkg1 := apikeys.New(func(c *apikeys.Config) {
+		calls1.Add(1)
+		c.Store = apikeys.NewMemoryStore()
+	})
+	_ = newTestApp(t, pkg1, map[string]string{"API_KEYS_PREFIX": "zts_"})
+	if got := calls1.Load(); got != 1 {
+		t.Fatalf("normal registration callback calls = %d, want 1", got)
+	}
+
+	// Case 2: Issuing a key before registration preserves the callback-created store and key.
+	var calls2 atomic.Int32
+	var createdStore apikeys.Store
+	pkg2 := apikeys.New(func(c *apikeys.Config) {
+		calls2.Add(1)
+		s := apikeys.NewMemoryStore()
+		createdStore = s
+		c.Store = s
+	})
+
+	issued, err := pkg2.Issue(ctx, apikeys.IssueInput{
+		OwnerID: "owner-pre",
+		Name:    "PreReg",
+	})
+	if err != nil {
+		t.Fatalf("pre-register Issue: %v", err)
+	}
+
+	_ = newTestApp(t, pkg2, map[string]string{})
+	if got := calls2.Load(); got != 1 {
+		t.Fatalf("pre-used registration callback calls = %d, want 1", got)
+	}
+	if pkg2.Store() != createdStore {
+		t.Fatalf("Register replaced pre-initialized store")
+	}
+	if _, err := pkg2.Verify(ctx, issued.Plaintext); err != nil {
+		t.Fatalf("pre-register issued key lost after Register: %v", err)
+	}
+}
+
+func TestFailedRegisterDoesNotMutateExistingServiceState(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := apikeys.NewMemoryStore()
+	svc := apikeys.New(func(c *apikeys.Config) {
+		c.Store = store
+	})
+
+	issued, err := svc.Issue(ctx, apikeys.IssueInput{
+		OwnerID: "owner-keep",
+		Name:    "Existing",
+	})
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	beforeCfg := svc.Config()
+
+	badEnv := config.NewEnv(map[string]string{
+		"APP_ENV":         "testing",
+		"APP_KEY":         crypt.GenerateKey(crypt.AES256CBC),
+		"API_KEYS_PREFIX": "bad prefix",
+	})
+	_, err = laravel.New(laravel.Options{
+		Config:   config.FromEnv(badEnv),
+		Env:      badEnv,
+		Packages: []laravel.Package{svc},
+	})
+	if err == nil {
+		t.Fatal("expected Register to fail for invalid API_KEYS_PREFIX")
+	}
+
+	afterCfg := svc.Config()
+	if afterCfg.Prefix != beforeCfg.Prefix {
+		t.Fatalf("failed Register mutated Prefix from %q to %q", beforeCfg.Prefix, afterCfg.Prefix)
+	}
+	if svc.Store() != store {
+		t.Fatal("failed Register replaced store")
+	}
+	if _, err := svc.Verify(ctx, issued.Plaintext); err != nil {
+		t.Fatalf("existing record broken after failed Register: %v", err)
+	}
+}
+
+func TestConfigFromEnvWindowSecondsRangeAndOverflow(t *testing.T) {
+	t.Parallel()
+
+	maxValidSecs := int64(math.MaxInt64) / int64(time.Second)
+
+	// Normal value succeeds.
+	svcNormal := apikeys.New()
+	_ = newTestApp(t, svcNormal, map[string]string{
+		"API_KEYS_DEFAULT_RATE_LIMIT_WINDOW_SECS": "120",
+	})
+	if got := svcNormal.Config().DefaultRateLimitWindow; got != 120*time.Second {
+		t.Fatalf("normal window = %v, want 120s", got)
+	}
+
+	// Max representable whole-second duration succeeds.
+	svcMax := apikeys.New()
+	_ = newTestApp(t, svcMax, map[string]string{
+		"API_KEYS_DEFAULT_RATE_LIMIT_WINDOW_SECS": strconv.FormatInt(maxValidSecs, 10),
+	})
+	if got := svcMax.Config().DefaultRateLimitWindow; got != time.Duration(maxValidSecs)*time.Second {
+		t.Fatalf("max valid window = %v, want %v", got, time.Duration(maxValidSecs)*time.Second)
+	}
+
+	// Overflow (+1 above max), negative, and non-numeric must fail registration.
+	for _, bad := range []string{
+		strconv.FormatInt(maxValidSecs+1, 10),
+		"-10",
+		"999999999999999999999999",
+		"not-a-number",
+	} {
+		badEnv := config.NewEnv(map[string]string{
+			"APP_ENV": "testing",
+			"APP_KEY": crypt.GenerateKey(crypt.AES256CBC),
+			"API_KEYS_DEFAULT_RATE_LIMIT_WINDOW_SECS": bad,
+		})
+		_, err := laravel.New(laravel.Options{
+			Config:   config.FromEnv(badEnv),
+			Env:      badEnv,
+			Packages: []laravel.Package{apikeys.New()},
+		})
+		if err == nil {
+			t.Fatalf("expected registration error for API_KEYS_DEFAULT_RATE_LIMIT_WINDOW_SECS=%q", bad)
+		}
+	}
+}
+
+func TestConfigAcceptedPrefixesCallerMutationIsolated(t *testing.T) {
+	t.Parallel()
+
+	callerSlice := []string{"leg1_", "leg2_"}
+	svc := apikeys.New(func(c *apikeys.Config) {
+		c.AcceptedPrefixes = callerSlice
+	})
+
+	// Trigger initialization, then mutate caller slice concurrently while reading Config().
+	_ = svc.Config()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 50 {
+			callerSlice[0] = fmt.Sprintf("mut_%d_", i)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			got := svc.Config().AcceptedPrefixes
+			if len(got) != 2 || got[0] != "leg1_" || got[1] != "leg2_" {
+				t.Errorf("Config().AcceptedPrefixes mutated to %v", got)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+func TestExactLimiterRetryAfterLimitReduction(t *testing.T) {
+	t.Parallel()
+
+	limiter := apikeys.NewSlidingWindowLimiter(10)
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	window := 60 * time.Second
+
+	for _, off := range []time.Duration{0, 10 * time.Second, 20 * time.Second} {
+		if r := limiter.Allow("k-red", 3, window, base.Add(off)); !r.Allowed {
+			t.Fatalf("initial allow at +%v failed", off)
+		}
+	}
+
+	// Lower limit from 3 to 1 at t=30s; all 3 entries must expire -> t=80s (RetryAfter=50s).
+	res := limiter.Allow("k-red", 1, window, base.Add(30*time.Second))
+	if res.Allowed {
+		t.Fatal("expected denied after limit reduction")
+	}
+	wantReset := base.Add(80 * time.Second)
+	if !res.ResetAt.Equal(wantReset) || res.RetryAfter != 50*time.Second {
+		t.Fatalf("got ResetAt=%v RetryAfter=%v, want ResetAt=%v RetryAfter=50s", res.ResetAt, res.RetryAfter, wantReset)
+	}
+	if r := limiter.Allow("k-red", 1, window, wantReset.Add(-time.Nanosecond)); r.Allowed {
+		t.Fatal("expected still denied 1ns before ResetAt")
+	}
+	if r := limiter.Allow("k-red", 1, window, wantReset); !r.Allowed {
+		t.Fatalf("expected allowed at ResetAt %v, got %+v", wantReset, r)
+	}
+}
+
+func TestApproxLimiterRetryAfterAccuracy(t *testing.T) {
+	t.Parallel()
+
+	const limit = 5000
+	window := 60 * time.Second
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	// 1. Full previous bucket at exact start of next window: should NOT report ~60s!
+	l1 := apikeys.NewSlidingWindowLimiter(10)
+	for range limit {
+		if r := l1.Allow("k", limit, window, base); !r.Allowed {
+			t.Fatal("filling prev bucket failed")
+		}
+	}
+	nextWin := base.Add(window)
+	res1 := l1.Allow("k", limit, window, nextWin)
+	if res1.Allowed {
+		t.Fatal("expected blocked at exact boundary of full prev bucket")
+	}
+	if res1.RetryAfter > time.Second {
+		t.Fatalf("full prev bucket RetryAfter = %v, want <= 1s (not full 60s window)", res1.RetryAfter)
+	}
+	if r := l1.Allow("k", limit, window, res1.ResetAt); !r.Allowed {
+		t.Fatalf("expected allowed at reported ResetAt %v, got %+v", res1.ResetAt, r)
+	}
+
+	// 2. Partially occupied current bucket (prev=5000, curr=2500 at +30s): should unblock shortly after, not at window end.
+	l3 := apikeys.NewSlidingWindowLimiter(10)
+	for range limit {
+		l3.Allow("k", limit, window, base)
+	}
+	tPartial := nextWin.Add(30 * time.Second)
+	// At +30s, weight = 0.5, prev*weight = 2500; 2500 requests succeed (curr becomes 2500), 2501st blocks!
+	for i := range 2500 {
+		if r := l3.Allow("k", limit, window, tPartial.Add(time.Millisecond)); !r.Allowed {
+			t.Fatalf("request %d at +30s+1ms unexpectedly blocked: %+v", i, r)
+		}
+	}
+	// Now curr=2500, prev=5000. At +30s+1ms, est = 2500 + 5000*(29.999/60) = 4999.91 -> 1 more makes curr=2501 -> est=5000.91 -> blocked!
+	blocked := l3.Allow("k", limit, window, tPartial.Add(time.Millisecond))
+	if blocked.Allowed {
+		// One more brings curr=2501, definitely blocked at +30s+1ms.
+		blocked = l3.Allow("k", limit, window, tPartial.Add(time.Millisecond))
+	}
+	if blocked.Allowed {
+		t.Fatal("expected partial bucket to be blocked")
+	}
+	if blocked.RetryAfter >= 5*time.Second {
+		t.Fatalf("partial bucket RetryAfter = %v, want small wait (<5s), not rest of window", blocked.RetryAfter)
+	}
+	if r := l3.Allow("k", limit, window, blocked.ResetAt); !r.Allowed {
+		t.Fatalf("partial bucket not allowed at ResetAt %v: %+v", blocked.ResetAt, r)
+	}
+
+	// 3. Full current bucket (curr=5000 at +10s): must wait until just past next window boundary (~50s).
+	l4 := apikeys.NewSlidingWindowLimiter(10)
+	t10 := base.Add(10 * time.Second)
+	for range limit {
+		if r := l4.Allow("k", limit, window, t10); !r.Allowed {
+			t.Fatal("filling full current bucket failed")
+		}
+	}
+	fullBlocked := l4.Allow("k", limit, window, t10)
+	if fullBlocked.Allowed {
+		t.Fatal("expected full current bucket to be blocked")
+	}
+	if fullBlocked.RetryAfter < 50*time.Second || fullBlocked.RetryAfter > 51*time.Second {
+		t.Fatalf("full current bucket RetryAfter = %v, want ~50s", fullBlocked.RetryAfter)
+	}
+	if r := l4.Allow("k", limit, window, fullBlocked.ResetAt); !r.Allowed {
+		t.Fatalf("full current bucket not allowed at ResetAt %v: %+v", fullBlocked.ResetAt, r)
+	}
+}
+
+func TestUsageByOwnerDeterministicTransportOrder(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := apikeys.NewMemoryStore()
+
+	for _, tr := range []string{"rest", "grpc", "graphql"} {
+		if err := store.RecordUsage(ctx, "owner-t", "k1", "2026-12-10", tr, "items.list"); err != nil {
+			t.Fatalf("RecordUsage(%s): %v", tr, err)
+		}
+	}
+
+	want := []string{"graphql", "grpc", "rest"}
+	for range 20 {
+		rows, err := store.UsageByOwner(ctx, "owner-t")
+		if err != nil {
+			t.Fatalf("UsageByOwner: %v", err)
+		}
+		if len(rows) != 3 {
+			t.Fatalf("len = %d, want 3", len(rows))
+		}
+		for i, w := range want {
+			if rows[i].Transport != w {
+				t.Fatalf("rows[%d].Transport = %q, want %q (full=%+v)", i, rows[i].Transport, w, rows)
+			}
+		}
+	}
+}
+
+func TestDecodeJSONResponseHelper(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		data    string
+		wantErr bool
+	}{
+		{"valid object", `{"ok":true}`, false},
+		{"empty body", "", false},
+		{"malformed json", `{"ok":`, true},
+		{"html error", `<html><body>500</body></html>`, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := decodeJSONResponse([]byte(tc.data))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("decodeJSONResponse(%q) err=%v, wantErr=%v", tc.data, err, tc.wantErr)
+			}
+		})
+	}
 }

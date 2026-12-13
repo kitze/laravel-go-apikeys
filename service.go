@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/web"
 )
 
@@ -54,6 +55,7 @@ type Service struct {
 	configure []func(*Config)
 
 	mu               sync.RWMutex
+	initialized      bool
 	cfg              Config
 	acceptedPrefixes []string
 	store            Store
@@ -61,22 +63,15 @@ type Service struct {
 }
 
 // New creates a new apikeys Service and laravel.Package.
-// Each configure function runs after environment defaults are loaded.
+// Each configure function runs once during initialization (either on Register
+// or lazily on first standalone use).
 func New(configure ...func(*Config)) *Service {
-	s := &Service{
-		configure: configure,
+	return &Service{
+		configure: slices.Clone(configure),
 	}
-	s.applyConfig(DefaultConfig())
-	return s
 }
 
-func (s *Service) applyConfig(base Config) {
-	cfg := base
-	for _, fn := range s.configure {
-		if fn != nil {
-			fn(&cfg)
-		}
-	}
+func normalizeConfig(cfg Config) Config {
 	if cfg.Header == "" {
 		cfg.Header = DefaultHeader
 	}
@@ -86,30 +81,111 @@ func (s *Service) applyConfig(base Config) {
 	if cfg.MaxRateLimitEntries <= 0 {
 		cfg.MaxRateLimitEntries = DefaultMaxRateLimitEntries
 	}
+	cfg.AcceptedPrefixes = slices.Clone(cfg.AcceptedPrefixes)
+	return cfg
+}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Service) prepareConfig(base Config) Config {
+	cfg := base
+	cfg.AcceptedPrefixes = slices.Clone(base.AcceptedPrefixes)
+	for _, fn := range s.configure {
+		if fn != nil {
+			fn(&cfg)
+		}
+	}
+	return normalizeConfig(cfg)
+}
 
-	if cfg.Store != nil {
+func mergeEnvIntoInitialized(current, envCfg Config, env *config.Env) Config {
+	merged := current
+	merged.AcceptedPrefixes = slices.Clone(current.AcceptedPrefixes)
+	if env == nil {
+		return normalizeConfig(merged)
+	}
+	def := DefaultConfig()
+	if _, ok := env.Lookup("API_KEYS_PREFIX"); ok && current.Prefix == def.Prefix {
+		merged.Prefix = envCfg.Prefix
+	}
+	if _, ok := env.Lookup("API_KEYS_ACCEPTED_PREFIXES"); ok && len(current.AcceptedPrefixes) == 0 {
+		merged.AcceptedPrefixes = slices.Clone(envCfg.AcceptedPrefixes)
+	}
+	if _, ok := env.Lookup("API_KEYS_HEADER"); ok && current.Header == def.Header {
+		merged.Header = envCfg.Header
+	}
+	if _, ok := env.Lookup("API_KEYS_ALLOW_QUERY_PARAM"); ok && current.AllowQueryParam == def.AllowQueryParam {
+		merged.AllowQueryParam = envCfg.AllowQueryParam
+	}
+	if _, ok := env.Lookup("API_KEYS_QUERY_PARAM"); ok && current.QueryParam == def.QueryParam {
+		merged.QueryParam = envCfg.QueryParam
+	}
+	if _, ok := env.Lookup("API_KEYS_DEFAULT_RATE_LIMIT_MAX"); ok && current.DefaultRateLimitMax == def.DefaultRateLimitMax {
+		merged.DefaultRateLimitMax = envCfg.DefaultRateLimitMax
+	}
+	if _, ok := env.Lookup("API_KEYS_DEFAULT_RATE_LIMIT_WINDOW_SECS"); ok && current.DefaultRateLimitWindow == def.DefaultRateLimitWindow {
+		merged.DefaultRateLimitWindow = envCfg.DefaultRateLimitWindow
+	}
+	return normalizeConfig(merged)
+}
+
+func (s *Service) installConfigLocked(cfg Config) {
+	cfg = normalizeConfig(cfg)
+	if s.store == nil {
+		if cfg.Store != nil {
+			s.store = cfg.Store
+		} else {
+			s.store = NewMemoryStore()
+		}
+	} else if cfg.Store != nil && !s.initialized {
 		s.store = cfg.Store
-	} else if s.store == nil {
-		s.store = NewMemoryStore()
 	}
 	if s.limiter == nil || s.limiter.maxEntries != cfg.MaxRateLimitEntries {
 		s.limiter = NewSlidingWindowLimiter(cfg.MaxRateLimitEntries)
 	}
 	s.cfg = cfg
 	s.acceptedPrefixes = cfg.AllAcceptedPrefixes()
+	s.initialized = true
+}
+
+func (s *Service) ensureInitialized() {
+	s.mu.RLock()
+	if s.initialized {
+		s.mu.RUnlock()
+		return
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.initialized {
+		return
+	}
+	cfg := s.prepareConfig(DefaultConfig())
+	s.installConfigLocked(cfg)
 }
 
 // Register installs the apikeys service into a Laravel application.
 func (s *Service) Register(app *laravel.Registrar) error {
-	s.applyConfig(configFromEnv(app.Env()))
-
-	cfg := s.Config()
-	if err := cfg.Validate(); err != nil {
+	env := app.Env()
+	envCfg, err := configFromEnv(env)
+	if err != nil {
 		return fmt.Errorf("apikeys: %w", err)
 	}
+
+	s.mu.Lock()
+	var candidate Config
+	if s.initialized {
+		// Callbacks already ran and store may already hold records; preserve
+		// runtime dependencies and apply unset-by-callback env settings.
+		candidate = mergeEnvIntoInitialized(s.cfg, envCfg, env)
+	} else {
+		candidate = s.prepareConfig(envCfg)
+	}
+	if err := candidate.Validate(); err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("apikeys: %w", err)
+	}
+	s.installConfigLocked(candidate)
+	s.mu.Unlock()
 
 	app.Services(s)
 	return nil
@@ -122,6 +198,7 @@ func From(ctx context.Context) *Service {
 
 // Config returns a snapshot of the service configuration.
 func (s *Service) Config() Config {
+	s.ensureInitialized()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	cp := s.cfg
@@ -131,12 +208,14 @@ func (s *Service) Config() Config {
 
 // Store returns the underlying Store.
 func (s *Service) Store() Store {
+	s.ensureInitialized()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.store
 }
 
 func (s *Service) state() (Config, []string, Store, *SlidingWindowLimiter) {
+	s.ensureInitialized()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.cfg, s.acceptedPrefixes, s.store, s.limiter
@@ -471,6 +550,9 @@ func (s *Service) UsageForOwner(ctx context.Context, ownerID string) ([]UsageDai
 
 // PruneUsageBefore deletes daily usage buckets strictly older than beforeDay (YYYY-MM-DD).
 func (s *Service) PruneUsageBefore(ctx context.Context, beforeDay string) (int64, error) {
+	if err := validateUsageDay(beforeDay); err != nil {
+		return 0, err
+	}
 	_, _, store, _ := s.state()
 	return store.PruneUsageBefore(ctx, beforeDay)
 }
