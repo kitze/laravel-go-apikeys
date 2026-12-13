@@ -581,3 +581,245 @@ func TestRateLimiterPerBucketExpiryOutOfOrderAndStoreDuplicateRejection(t *testi
 		t.Fatalf("duplicate id Create = %v, want ErrInvalidInput", err)
 	}
 }
+
+func TestMemoryStoreTouchUsageOutOfOrder(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := apikeys.NewMemoryStore()
+
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(1 * time.Second)
+	t2 := t0.Add(2 * time.Second)
+	t3 := t0.Add(5 * time.Second)
+
+	if err := store.Create(ctx, &apikeys.Key{
+		ID:        "key-ooo",
+		OwnerID:   "owner-1",
+		KeyHash:   "hash-ooo",
+		Enabled:   true,
+		CreatedAt: t0,
+		UpdatedAt: t0,
+	}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Later timestamp arrives first, earlier timestamp arrives second.
+	if _, err := store.TouchUsage(ctx, "key-ooo", t2); err != nil {
+		t.Fatalf("TouchUsage t2: %v", err)
+	}
+	if _, err := store.TouchUsage(ctx, "key-ooo", t1); err != nil {
+		t.Fatalf("TouchUsage t1: %v", err)
+	}
+
+	got, err := store.FindByID(ctx, "owner-1", "key-ooo")
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if got.RequestCount != 2 {
+		t.Fatalf("RequestCount = %d, want 2", got.RequestCount)
+	}
+	if got.LastUsedAt == nil || !got.LastUsedAt.Equal(t2) {
+		t.Fatalf("LastUsedAt = %v, want %v", got.LastUsedAt, t2)
+	}
+	if !got.UpdatedAt.Equal(t2) {
+		t.Fatalf("UpdatedAt = %v, want %v", got.UpdatedAt, t2)
+	}
+
+	// Equal timestamp still increments count without regressing timestamps.
+	if _, err := store.TouchUsage(ctx, "key-ooo", t2); err != nil {
+		t.Fatalf("TouchUsage equal t2: %v", err)
+	}
+	got, err = store.FindByID(ctx, "owner-1", "key-ooo")
+	if err != nil {
+		t.Fatalf("FindByID after equal: %v", err)
+	}
+	if got.RequestCount != 3 || !got.LastUsedAt.Equal(t2) || !got.UpdatedAt.Equal(t2) {
+		t.Fatalf("after equal touch: count=%d last=%v updated=%v", got.RequestCount, got.LastUsedAt, got.UpdatedAt)
+	}
+
+	// Independent comparisons: SetEnabled advances UpdatedAt to t3; a TouchUsage at t2+1s
+	// advances LastUsedAt to t2+1s while preserving UpdatedAt at t3.
+	if _, err := store.SetEnabled(ctx, "owner-1", "key-ooo", true, t3); err != nil {
+		t.Fatalf("SetEnabled: %v", err)
+	}
+	t2b := t2.Add(time.Second)
+	if _, err := store.TouchUsage(ctx, "key-ooo", t2b); err != nil {
+		t.Fatalf("TouchUsage t2b: %v", err)
+	}
+	got, err = store.FindByID(ctx, "owner-1", "key-ooo")
+	if err != nil {
+		t.Fatalf("FindByID after SetEnabled+TouchUsage: %v", err)
+	}
+	if got.RequestCount != 4 || !got.LastUsedAt.Equal(t2b) || !got.UpdatedAt.Equal(t3) {
+		t.Fatalf("independent monotonic check failed: count=%d last=%v (want %v) updated=%v (want %v)",
+			got.RequestCount, got.LastUsedAt, t2b, got.UpdatedAt, t3)
+	}
+
+	// Channel-coordinated concurrent out-of-order variant.
+	laterDone := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	tLater := t3.Add(10 * time.Second)
+	tEarlier := t3.Add(5 * time.Second)
+	go func() {
+		defer wg.Done()
+		if _, err := store.TouchUsage(ctx, "key-ooo", tLater); err != nil {
+			t.Errorf("concurrent later TouchUsage: %v", err)
+		}
+		close(laterDone)
+	}()
+	go func() {
+		defer wg.Done()
+		<-laterDone
+		if _, err := store.TouchUsage(ctx, "key-ooo", tEarlier); err != nil {
+			t.Errorf("concurrent earlier TouchUsage: %v", err)
+		}
+	}()
+	wg.Wait()
+
+	got, err = store.FindByID(ctx, "owner-1", "key-ooo")
+	if err != nil {
+		t.Fatalf("FindByID concurrent: %v", err)
+	}
+	if got.RequestCount != 6 || !got.LastUsedAt.Equal(tLater) || !got.UpdatedAt.Equal(tLater) {
+		t.Fatalf("concurrent out-of-order regressed: count=%d last=%v updated=%v want %v",
+			got.RequestCount, got.LastUsedAt, got.UpdatedAt, tLater)
+	}
+}
+
+func TestUsageForOwnerNormalizationRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name     string
+		recorded string
+		queried  string
+	}{
+		{name: "exact", recorded: "owner-1", queried: "owner-1"},
+		{name: "spaces on record", recorded: " owner-1 ", queried: "owner-1"},
+		{name: "spaces on both", recorded: " owner-1 ", queried: " owner-1 "},
+		{name: "tabs and newlines on record", recorded: "\towner-1\n", queried: "owner-1"},
+		{name: "spaces on query", recorded: "owner-1", queried: " owner-1 "},
+		{name: "tabs and newlines on query", recorded: "owner-1", queried: "\towner-1\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			svc := apikeys.New(func(cfg *apikeys.Config) {
+				cfg.Store = apikeys.NewMemoryStore()
+				cfg.Now = func() time.Time { return fixedNow }
+			})
+			ctx := context.Background()
+
+			if err := svc.RecordUsage(ctx, tc.recorded, "key-1", "rest", "items.list"); err != nil {
+				t.Fatalf("RecordUsage(%q): %v", tc.recorded, err)
+			}
+			got, err := svc.UsageForOwner(ctx, tc.queried)
+			if err != nil {
+				t.Fatalf("UsageForOwner(%q): %v", tc.queried, err)
+			}
+			if len(got) != 1 {
+				t.Fatalf("UsageForOwner(%q) len = %d, want 1", tc.queried, len(got))
+			}
+			if got[0].OwnerID != "owner-1" || got[0].Requests != 1 || got[0].Day != "2026-12-06" {
+				t.Fatalf("unexpected usage row: %+v", got[0])
+			}
+		})
+	}
+}
+
+func TestMemoryStoreUsagePartitioningPruningAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := apikeys.NewMemoryStore()
+
+	// Populate 3 owners with multiple days and operations.
+	for _, rec := range []struct {
+		owner, key, day, transport, op string
+		count                          int
+	}{
+		{"owner-a", "k1", "2026-12-04", "rest", "items.get", 2},
+		{"owner-a", "k1", "2026-12-06", "rest", "items.list", 3},
+		{"owner-a", "k2", "2026-12-06", "mcp", "items.create", 1},
+		{"owner-b", "k3", "2026-12-03", "rest", "items.delete", 4},
+		{"owner-c", "k4", "2026-12-05", "rest", "items.update", 5},
+	} {
+		for range rec.count {
+			if err := store.RecordUsage(ctx, rec.owner, rec.key, rec.day, rec.transport, rec.op); err != nil {
+				t.Fatalf("RecordUsage: %v", err)
+			}
+		}
+	}
+
+	usageA, err := store.UsageByOwner(ctx, "owner-a")
+	if err != nil {
+		t.Fatalf("UsageByOwner(owner-a): %v", err)
+	}
+	if len(usageA) != 3 {
+		t.Fatalf("owner-a usage len = %d, want 3", len(usageA))
+	}
+	// Verify descending day, then ascending key ID ordering.
+	if usageA[0].Day != "2026-12-06" || usageA[0].APIKeyID != "k1" || usageA[0].Requests != 3 ||
+		usageA[1].Day != "2026-12-06" || usageA[1].APIKeyID != "k2" || usageA[1].Requests != 1 ||
+		usageA[2].Day != "2026-12-04" || usageA[2].APIKeyID != "k1" || usageA[2].Requests != 2 {
+		t.Fatalf("unexpected owner-a ordering/counts: %+v", usageA)
+	}
+
+	absent, err := store.UsageByOwner(ctx, "owner-absent")
+	if err != nil {
+		t.Fatalf("UsageByOwner(absent): %v", err)
+	}
+	if len(absent) != 0 {
+		t.Fatalf("absent owner usage len = %d, want 0", len(absent))
+	}
+
+	// Prune strictly older than 2026-12-05 -> deletes owner-a 12-04 and owner-b 12-03 (2 buckets).
+	pruned, err := store.PruneUsageBefore(ctx, "2026-12-05")
+	if err != nil || pruned != 2 {
+		t.Fatalf("PruneUsageBefore = (%d, %v), want (2, nil)", pruned, err)
+	}
+	usageB, _ := store.UsageByOwner(ctx, "owner-b")
+	if len(usageB) != 0 {
+		t.Fatalf("owner-b after prune len = %d, want 0", len(usageB))
+	}
+	usageC, _ := store.UsageByOwner(ctx, "owner-c")
+	if len(usageC) != 1 || usageC[0].Requests != 5 {
+		t.Fatalf("owner-c after prune = %+v, want 1 bucket with 5 requests", usageC)
+	}
+
+	// Concurrent reader/writer stress test under -race.
+	var wg sync.WaitGroup
+	now := time.Date(2026, 12, 6, 16, 0, 0, 0, time.UTC)
+	for i := range 8 {
+		owner := fmt.Sprintf("conc-owner-%d", i%3)
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 20 {
+				id := fmt.Sprintf("k-%d-%d", idx, j)
+				_ = store.Create(ctx, &apikeys.Key{
+					ID:        id,
+					OwnerID:   owner,
+					KeyHash:   "hash-" + id,
+					Enabled:   true,
+					CreatedAt: now.Add(time.Duration(j) * time.Second),
+					UpdatedAt: now,
+				})
+				_ = store.RecordUsage(ctx, owner, id, "2026-12-06", "rest", "op")
+				_, _ = store.TouchUsage(ctx, id, now.Add(time.Duration(20-j)*time.Second))
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				_, _ = store.ListByOwner(ctx, owner)
+				_, _ = store.UsageByOwner(ctx, owner)
+			}
+		}()
+	}
+	wg.Wait()
+}

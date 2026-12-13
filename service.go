@@ -229,7 +229,7 @@ func (s *Service) Issue(ctx context.Context, input IssueInput) (*IssuedKey, erro
 		return nil, fmt.Errorf("%w: prefix %q is not in accepted prefixes", ErrInvalidInput, prefix)
 	}
 
-	ownerID := strings.TrimSpace(input.OwnerID)
+	ownerID := normalizeOwnerID(input.OwnerID)
 	name := strings.TrimSpace(input.Name)
 	if ownerID == "" || len(ownerID) > maxOwnerIDLen {
 		return nil, fmt.Errorf("%w: owner_id must be 1..=%d bytes", ErrInvalidInput, maxOwnerIDLen)
@@ -436,10 +436,14 @@ func (s *Service) PruneExpired(ctx context.Context) (int64, error) {
 	return store.PruneExpired(ctx, cfg.now())
 }
 
+func normalizeOwnerID(ownerID string) string {
+	return strings.TrimSpace(ownerID)
+}
+
 // RecordUsage records a daily UTC usage event for (ownerID, keyID, transport, operation).
 func (s *Service) RecordUsage(ctx context.Context, ownerID, keyID, transport, operation string) error {
 	cfg, _, store, _ := s.state()
-	ownerID = strings.TrimSpace(ownerID)
+	ownerID = normalizeOwnerID(ownerID)
 	transport = strings.TrimSpace(transport)
 	operation = strings.TrimSpace(operation)
 	if ownerID == "" || len(ownerID) > maxOwnerIDLen ||
@@ -462,7 +466,7 @@ func (s *Service) RecordUsageForKey(ctx context.Context, key *Key, transport, op
 // UsageForOwner returns all daily UTC usage buckets for ownerID.
 func (s *Service) UsageForOwner(ctx context.Context, ownerID string) ([]UsageDaily, error) {
 	_, _, store, _ := s.state()
-	return store.UsageByOwner(ctx, ownerID)
+	return store.UsageByOwner(ctx, normalizeOwnerID(ownerID))
 }
 
 // PruneUsageBefore deletes daily usage buckets strictly older than beforeDay (YYYY-MM-DD).

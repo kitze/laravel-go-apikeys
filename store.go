@@ -25,6 +25,8 @@ type Store interface {
 	FindByHash(ctx context.Context, keyHash string) (*Key, error)
 	FindByID(ctx context.Context, ownerID, keyID string) (*Key, error)
 	ListByOwner(ctx context.Context, ownerID string) ([]*Key, error)
+	// TouchUsage increments the key's usage count and advances LastUsedAt and
+	// UpdatedAt monotonically so out-of-order concurrent updates never regress timestamps.
 	TouchUsage(ctx context.Context, keyID string, usedAt time.Time) (*Key, error)
 	SetEnabled(ctx context.Context, ownerID, keyID string, enabled bool, updatedAt time.Time) (*Key, error)
 	Revoke(ctx context.Context, ownerID, keyID string, revokedAt time.Time) error
@@ -47,7 +49,7 @@ type MemoryStore struct {
 	mu     sync.RWMutex
 	byID   map[string]*Key
 	byHash map[string]string
-	usage  map[usageKey]int64
+	usage  map[string]map[usageKey]int64
 }
 
 // NewMemoryStore creates an initialized, thread-safe MemoryStore.
@@ -55,7 +57,7 @@ func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		byID:   make(map[string]*Key),
 		byHash: make(map[string]string),
-		usage:  make(map[usageKey]int64),
+		usage:  make(map[string]map[usageKey]int64),
 	}
 }
 
@@ -105,7 +107,7 @@ func (m *MemoryStore) FindByID(_ context.Context, ownerID, keyID string) (*Key, 
 	return k.Clone(), nil
 }
 
-func (m *MemoryStore) ListByOwner(_ context.Context, ownerID string) ([]*Key, error) {
+func (m *MemoryStore) snapshotKeysByOwner(ownerID string) []*Key {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
@@ -115,6 +117,11 @@ func (m *MemoryStore) ListByOwner(_ context.Context, ownerID string) ([]*Key, er
 			out = append(out, k.Clone())
 		}
 	}
+	return out
+}
+
+func (m *MemoryStore) ListByOwner(_ context.Context, ownerID string) ([]*Key, error) {
+	out := m.snapshotKeysByOwner(ownerID)
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
 			return out[i].CreatedAt.After(out[j].CreatedAt)
@@ -140,8 +147,13 @@ func (m *MemoryStore) TouchUsage(_ context.Context, keyID string, usedAt time.Ti
 	}
 	k.RequestCount++
 	ts := usedAt.UTC()
-	k.LastUsedAt = &ts
-	k.UpdatedAt = ts
+	if k.LastUsedAt == nil || ts.After(*k.LastUsedAt) {
+		lastUsed := ts
+		k.LastUsedAt = &lastUsed
+	}
+	if ts.After(k.UpdatedAt) {
+		k.UpdatedAt = ts
+	}
 	return k.Clone(), nil
 }
 
@@ -194,6 +206,11 @@ func (m *MemoryStore) RecordUsage(_ context.Context, ownerID, keyID, day, transp
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	byOwner := m.usage[ownerID]
+	if byOwner == nil {
+		byOwner = make(map[usageKey]int64)
+		m.usage[ownerID] = byOwner
+	}
 	uk := usageKey{
 		ownerID:   ownerID,
 		apiKeyID:  keyID,
@@ -201,27 +218,31 @@ func (m *MemoryStore) RecordUsage(_ context.Context, ownerID, keyID, day, transp
 		transport: transport,
 		operation: operation,
 	}
-	m.usage[uk]++
+	byOwner[uk]++
 	return nil
 }
 
-func (m *MemoryStore) UsageByOwner(_ context.Context, ownerID string) ([]UsageDaily, error) {
+func (m *MemoryStore) snapshotUsageByOwner(ownerID string) []UsageDaily {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	out := make([]UsageDaily, 0)
-	for uk, count := range m.usage {
-		if uk.ownerID == ownerID {
-			out = append(out, UsageDaily{
-				OwnerID:   uk.ownerID,
-				APIKeyID:  uk.apiKeyID,
-				Day:       uk.day,
-				Transport: uk.transport,
-				Operation: uk.operation,
-				Requests:  count,
-			})
-		}
+	byOwner := m.usage[ownerID]
+	out := make([]UsageDaily, 0, len(byOwner))
+	for uk, count := range byOwner {
+		out = append(out, UsageDaily{
+			OwnerID:   uk.ownerID,
+			APIKeyID:  uk.apiKeyID,
+			Day:       uk.day,
+			Transport: uk.transport,
+			Operation: uk.operation,
+			Requests:  count,
+		})
 	}
+	return out
+}
+
+func (m *MemoryStore) UsageByOwner(_ context.Context, ownerID string) ([]UsageDaily, error) {
+	out := m.snapshotUsageByOwner(ownerID)
 	slices.SortFunc(out, func(a, b UsageDaily) int {
 		if a.Day != b.Day {
 			if a.Day > b.Day {
@@ -251,10 +272,15 @@ func (m *MemoryStore) PruneUsageBefore(_ context.Context, beforeDay string) (int
 	defer m.mu.Unlock()
 
 	var pruned int64
-	for uk := range m.usage {
-		if uk.day < beforeDay {
-			delete(m.usage, uk)
-			pruned++
+	for ownerID, byOwner := range m.usage {
+		for uk := range byOwner {
+			if uk.day < beforeDay {
+				delete(byOwner, uk)
+				pruned++
+			}
+		}
+		if len(byOwner) == 0 {
+			delete(m.usage, ownerID)
 		}
 	}
 	return pruned, nil
